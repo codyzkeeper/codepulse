@@ -39,6 +39,8 @@ actor GitHubAPI {
     private let decoder: JSONDecoder
     private var blockedUntil: Date?
     private(set) var rateState = GitHubRateState(remaining: nil, resetAt: nil)
+    /// Points used in the GraphQL bucket. REST responses count separately and never change it.
+    private(set) var pointUsage: GitHubPointUsage?
     private(set) var notificationPollInterval: TimeInterval = 60
 
     init(token: String, session: URLSession? = nil, retryBaseDelay: TimeInterval = 0.5) {
@@ -188,34 +190,15 @@ actor GitHubAPI {
             return GitHubActionDiscovery(pullRequests: [], searchDisagreementCount: 0)
         }
 
-        // Keep arbitrary user-selected label sets from creating an unbounded
-        // burst of concurrent Search API calls. Six lanes preserve responsive
-        // refreshes while leaving headroom for the rest of the sync pipeline.
-        var searchResults: [[GitHubPullRequestNode]] = []
-        for batch in configuration.enabledRules.chunked(into: 6) {
-            let pages = try await withThrowingTaskGroup(
-                of: [GitHubPullRequestNode].self,
-                returning: [[GitHubPullRequestNode]].self
-            ) { group in
-                for rule in batch {
-                    group.addTask { [self] in
-                        try await searchPullRequests(query: configuration.searchQuery(for: rule))
-                    }
-                }
-                var results: [[GitHubPullRequestNode]] = []
-                for try await page in group { results.append(page) }
-                return results
-            }
-            searchResults.append(contentsOf: pages)
-        }
         var searchNodes: [String: GitHubPullRequestNode] = [:]
-        for result in searchResults {
-            for node in result {
+        for labels in try configuration.searchLabelGroups() {
+            for node in try await searchPullRequests(labels: labels, configuration: configuration) {
                 searchNodes[node.id] = node
             }
         }
         let allIDs = Set(searchNodes.keys).union(candidateIDs)
-        let chunks = allIDs.sorted().chunked(into: 20)
+        // A hundred IDs is the most GitHub accepts, and costs the same single point as one.
+        let chunks = allIDs.sorted().chunked(into: 100)
         var direct: [GitHubActionPullRequest] = []
         for batch in chunks.chunked(into: 6) {
             let pulls = try await withThrowingTaskGroup(
@@ -246,6 +229,21 @@ actor GitHubAPI {
             pullRequests: direct.sorted { ($0.repository, $0.number) < ($1.repository, $1.number) },
             searchDisagreementCount: disagreement
         )
+    }
+
+    /// Bisects the labels when their combined matches exceed what one search can return.
+    private func searchPullRequests(
+        labels: [String],
+        configuration: ActionNotificationConfiguration
+    ) async throws -> [GitHubPullRequestNode] {
+        do {
+            return try await searchPullRequests(query: configuration.searchQuery(labels: labels))
+        } catch GitHubAPIError.incompleteDiscovery where labels.count > 1 {
+            let middle = labels.count / 2
+            let first = try await searchPullRequests(labels: Array(labels[..<middle]), configuration: configuration)
+            let second = try await searchPullRequests(labels: Array(labels[middle...]), configuration: configuration)
+            return first + second
+        }
     }
 
     private func directActionPullRequests(
@@ -433,26 +431,26 @@ actor GitHubAPI {
             }
     }
 
-    func recentTimeline(pullRequestID: String) async throws -> RecentPullRequestUpdate {
-        let envelope: TimelineEnvelope = try await graphQL(
-            query: Self.recentTimelineQuery,
-            variables: ["id": pullRequestID]
-        )
-        guard let pull = envelope.data.node,
-              let updatedAt = pull.updatedAt,
-              let isDraft = pull.isDraft,
-              let state = pull.state else { throw GitHubAPIError.invalidResponse }
-        return RecentPullRequestUpdate(
-            id: pullRequestID,
-            updatedAt: updatedAt,
-            isDraft: isDraft,
-            state: state,
-            mergedAt: pull.mergedAt,
-            closedAt: pull.closedAt,
-            events: pull.timelineItems.nodes.enumerated().compactMap { sourceOrder, node in
-                node?.event(pullRequestID: pullRequestID, sourceOrder: sourceOrder)
-            }
-        )
+    /// Reads the latest timeline of several pull requests in one request. A pull
+    /// request GitHub could not fully return is left out and reported in `error`,
+    /// so it cannot hold back the others; a failure of the whole request throws.
+    func recentTimelines(pullRequestIDs ids: [String]) async throws -> RecentTimelineBatch {
+        guard !ids.isEmpty else { return RecentTimelineBatch(updates: [], error: nil) }
+        let (data, errors) = try await graphQLResponse(query: Self.recentTimelinesQuery, variables: ["ids": ids])
+        let failedIndexes = errors.map(\.nodeIndex)
+        guard !failedIndexes.contains(nil) else { throw GitHubAPIError.graphQL(errors.map(\.message)) }
+        guard let nodes = try? decoder.decode(RecentTimelinesEnvelope.self, from: data).data.nodes,
+              nodes.count == ids.count else {
+            throw errors.isEmpty ? GitHubAPIError.invalidResponse : GitHubAPIError.graphQL(errors.map(\.message))
+        }
+        // GitHub returns nodes in the order requested, with null for one it cannot resolve.
+        let updates = zip(ids, nodes).enumerated().compactMap { index, entry in
+            failedIndexes.contains(index) ? nil : entry.1?.pull?.recentUpdate(pullRequestID: entry.0)
+        }
+        let error: GitHubAPIError? = updates.count == ids.count
+            ? nil
+            : errors.first.map { .graphQL([$0.message]) } ?? .invalidResponse
+        return RecentTimelineBatch(updates: updates, error: error)
     }
 
     func notifications(since: Date?) async throws -> [GitHubNotificationThread] {
@@ -576,6 +574,16 @@ actor GitHubAPI {
     }
 
     private func graphQL<T: Decodable>(query: String, variables: [String: Any]) async throws -> T {
+        let (data, errors) = try await graphQLResponse(query: query, variables: variables)
+        guard errors.isEmpty else { throw GitHubAPIError.graphQL(errors.map(\.message)) }
+        return try decoder.decode(T.self, from: data)
+    }
+
+    /// Returns GraphQL errors beside the body for callers that can use partial data.
+    private func graphQLResponse(
+        query: String,
+        variables: [String: Any]
+    ) async throws -> (data: Data, errors: [GraphQLErrors.Item]) {
         guard query.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("query") else {
             throw GitHubAPIError.unsafeGraphQLDocument
         }
@@ -583,16 +591,17 @@ actor GitHubAPI {
         request.httpMethod = "POST"
         request.httpBody = try JSONSerialization.data(withJSONObject: ["query": query, "variables": variables])
         let (data, response) = try await data(for: request)
-        try updateAndValidate(response: response, data: data)
-        if let errors = try? decoder.decode(GraphQLErrors.self, from: data), !errors.errors.isEmpty {
-            let messages = errors.errors.map(\.message)
-            if rateState.remaining == 0 || messages.contains(where: Self.isRateLimitMessage) {
-                let retryAt = blockRequests(until: rateState.resetAt)
-                throw GitHubAPIError.rateLimited(resetAt: retryAt)
-            }
-            throw GitHubAPIError.graphQL(messages)
+        if let usage = (response as? HTTPURLResponse).flatMap(GitHubPointUsage.init(response:)) {
+            pointUsage = usage
         }
-        return try decoder.decode(T.self, from: data)
+        try updateAndValidate(response: response, data: data)
+        let errors = (try? decoder.decode(GraphQLErrors.self, from: data))?.errors ?? []
+        if !errors.isEmpty,
+           rateState.remaining == 0 || errors.contains(where: { Self.isRateLimitMessage($0.message) }) {
+            let retryAt = blockRequests(until: rateState.resetAt)
+            throw GitHubAPIError.rateLimited(resetAt: retryAt)
+        }
+        return (data, errors)
     }
 
     private func authorizedRequest(url: URL) -> URLRequest {
@@ -763,9 +772,9 @@ actor GitHubAPI {
     }
     """#
 
-    private static let recentTimelineQuery = #"""
-    query PullRequestRecentTimeline($id: ID!) {
-      node(id: $id) {
+    private static let recentTimelinesQuery = #"""
+    query PullRequestRecentTimelines($ids: [ID!]!) {
+      nodes(ids: $ids) {
         ... on PullRequest {
           updatedAt isDraft state mergedAt closedAt
           timelineItems(last: 100, itemTypes: [ASSIGNED_EVENT, UNASSIGNED_EVENT, REVIEW_REQUESTED_EVENT, REVIEW_REQUEST_REMOVED_EVENT, REVIEW_DISMISSED_EVENT, PULL_REQUEST_REVIEW, READY_FOR_REVIEW_EVENT, CONVERT_TO_DRAFT_EVENT, REOPENED_EVENT, MERGED_EVENT, CLOSED_EVENT]) {
@@ -844,7 +853,31 @@ actor GitHubAPI {
 
 }
 
-private struct GraphQLErrors: Decodable { struct Item: Decodable { let message: String }; let errors: [Item] }
+private struct GraphQLErrors: Decodable {
+    let errors: [Item]
+
+    struct Item: Decodable {
+        let message: String
+        let path: [PathComponent]?
+
+        /// The position in a top-level `nodes(ids:)` list this error belongs to.
+        var nodeIndex: Int? {
+            guard let path, path.count >= 2, path[0].name == "nodes" else { return nil }
+            return path[1].index
+        }
+    }
+
+    struct PathComponent: Decodable {
+        let name: String?
+        let index: Int?
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            name = try? container.decode(String.self)
+            index = try? container.decode(Int.self)
+        }
+    }
+}
 private struct GitHubErrorMessage: Decodable { let message: String }
 
 struct GitHubLabelCatalogEntry: Codable, Equatable, Identifiable, Sendable {
@@ -917,8 +950,37 @@ private struct TimelineEnvelope: Decodable {
         let mergedAt: Date?
         let closedAt: Date?
         let timelineItems: Items
+
+        func recentUpdate(pullRequestID: String) -> RecentPullRequestUpdate? {
+            guard let updatedAt, let isDraft, let state else { return nil }
+            return RecentPullRequestUpdate(
+                id: pullRequestID,
+                updatedAt: updatedAt,
+                isDraft: isDraft,
+                state: state,
+                mergedAt: mergedAt,
+                closedAt: closedAt,
+                events: timelineItems.nodes.enumerated().compactMap { sourceOrder, node in
+                    node?.event(pullRequestID: pullRequestID, sourceOrder: sourceOrder)
+                }
+            )
+        }
     }
     struct Items: Decodable { let pageInfo: PageInfo; let nodes: [GitHubTimelineNode?] }
+}
+
+private struct RecentTimelinesEnvelope: Decodable {
+    let data: DataBody
+    struct DataBody: Decodable { let nodes: [Node?] }
+    struct Node: Decodable {
+        let pull: TimelineEnvelope.Pull?
+        init(from decoder: Decoder) throws { pull = try? TimelineEnvelope.Pull(from: decoder) }
+    }
+}
+
+struct RecentTimelineBatch: Sendable {
+    let updates: [RecentPullRequestUpdate]
+    let error: GitHubAPIError?
 }
 
 struct RecentPullRequestUpdate: Sendable {
@@ -1003,7 +1065,7 @@ private struct ActionLabelTransition: Decodable {
     enum CodingKeys: String, CodingKey { case typeName = "__typename", id, createdAt, label }
 }
 
-private extension Array {
+extension Array {
     func chunked(into size: Int) -> [[Element]] {
         guard size > 0 else { return [] }
         return stride(from: 0, to: count, by: size).map { Array(self[$0..<Swift.min($0 + size, count)]) }

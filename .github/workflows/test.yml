@@ -1,0 +1,45 @@
+name: Test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Unit tests
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: xcodebuild -version
+      - name: Run unit tests
+        run: >
+          xcodebuild test
+          -project PRThroughput.xcodeproj
+          -scheme PRThroughput
+          -destination 'platform=macOS,arch=arm64'
+          CODE_SIGNING_ALLOWED=NO
+
+  release:
+    name: Universal release build
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: command -v xcodegen || brew install xcodegen
+      - run: Scripts/build_release.sh
+      - name: Archive the app with its signature intact
+        run: ditto -c -k --keepParent outputs/Codepulse.app Codepulse.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Codepulse
+          path: Codepulse.zip
+          retention-days: 7

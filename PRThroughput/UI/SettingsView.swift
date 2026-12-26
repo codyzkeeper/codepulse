@@ -170,7 +170,7 @@ struct SettingsView: View {
         if model.isSyncing { return "Refreshing" }
         if model.snapshot?.metadata.lastActionLabelError != nil { return "Error — previous verified state preserved" }
         guard let date = model.snapshot?.metadata.lastSuccessfulActionLabelSync else { return "Waiting for first sync" }
-        return Date().timeIntervalSince(date) > 60 ? "Stale — \(date.formatted())" : "Fresh — \(date.formatted())"
+        return Date().timeIntervalSince(date) > RefreshSchedule.quickStaleAfter(at: model.refreshPace) ? "Stale — \(date.formatted())" : "Fresh — \(date.formatted())"
     }
 
     private func repositoryDetail(_ choice: MetricRepositoryChoice) -> String {
