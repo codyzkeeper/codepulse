@@ -916,13 +916,13 @@ final class GitHubAPITests: XCTestCase {
 
         _ = try await api.viewer()
         _ = try await api.notifications(since: nil)
-        let afterREST = await api.pointUsage
-        XCTAssertEqual(afterREST, GitHubPointUsage(used: 2_600, resetAt: reset))
+        let afterREST = await api.pointWindows.usages
+        XCTAssertEqual(afterREST, [GitHubPointUsage(used: 2_600, resetAt: reset)])
 
         used = 5_000
         _ = try? await api.viewer()
-        let afterRejection = await api.pointUsage
-        XCTAssertEqual(afterRejection, GitHubPointUsage(used: 5_000, resetAt: reset))
+        let afterRejection = await api.pointWindows.usages
+        XCTAssertEqual(afterRejection, [GitHubPointUsage(used: 5_000, resetAt: reset)])
     }
 
     private static let emptyActionTimeline = #"{"data":{"node":{"timelineItems":{"pageInfo":{"hasNextPage":false,"endCursor":null,"hasPreviousPage":false,"startCursor":null},"nodes":[]}}}}"#

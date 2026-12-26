@@ -819,7 +819,7 @@ final class AppModel: ObservableObject {
 
     private func currentRefreshPace() async -> RefreshPace? {
         guard let coordinator else { return nil }
-        return RefreshPace.resolve(usage: await coordinator.pointUsage(), now: Date())
+        return RefreshPace.resolve(usages: await coordinator.pointUsages(), now: Date())
     }
 
     private func updateRefreshPace() async {

@@ -8,7 +8,7 @@ final class RefreshScheduleTests: XCTestCase {
 
     func testPaceFollowsPointsUsedRatherThanPointsRemaining() {
         func pace(_ used: Int) -> RefreshPace {
-            .resolve(usage: GitHubPointUsage(used: used, resetAt: reset), now: now)
+            .resolve(usages: [GitHubPointUsage(used: used, resetAt: reset)], now: now)
         }
         XCTAssertEqual(pace(0), .normal)
         XCTAssertEqual(pace(2_499), .normal)
@@ -20,13 +20,34 @@ final class RefreshScheduleTests: XCTestCase {
 
     func testPaceReturnsToNormalAtTheResetAndNeverPausesWithoutOne() {
         let usage = GitHubPointUsage(used: 4_500, resetAt: reset)
-        XCTAssertEqual(RefreshPace.resolve(usage: usage, now: reset.addingTimeInterval(-1)), .paused(until: reset))
-        XCTAssertEqual(RefreshPace.resolve(usage: usage, now: reset), .normal)
-        XCTAssertEqual(RefreshPace.resolve(usage: nil, now: now), .normal)
+        XCTAssertEqual(RefreshPace.resolve(usages: [usage], now: reset.addingTimeInterval(-1)), .paused(until: reset))
+        XCTAssertEqual(RefreshPace.resolve(usages: [usage], now: reset), .normal)
+        XCTAssertEqual(RefreshPace.resolve(usages: [], now: now), .normal)
         XCTAssertEqual(
-            RefreshPace.resolve(usage: GitHubPointUsage(used: 4_500, resetAt: nil), now: now), .slowed,
+            RefreshPace.resolve(usages: [GitHubPointUsage(used: 4_500, resetAt: nil)], now: now), .slowed,
             "A pause with no known end would never lift."
         )
+    }
+
+    func testPaceFollowsTheFullestWindowWhenGitHubAlternatesBetweenTwo() {
+        let laterReset = reset.addingTimeInterval(900)
+        var windows = GitHubPointWindows()
+        func pace(at date: Date) -> RefreshPace { .resolve(usages: windows.usages, now: date) }
+
+        windows.record(GitHubPointUsage(used: 4_100, resetAt: reset), now: now)
+        windows.record(GitHubPointUsage(used: 30, resetAt: laterReset), now: now)
+        XCTAssertEqual(pace(at: now), .paused(until: reset), "A quieter window must not lift the pause")
+        XCTAssertEqual(pace(at: reset), .normal)
+
+        windows.record(GitHubPointUsage(used: 4_000, resetAt: laterReset), now: now)
+        XCTAssertEqual(pace(at: now), .paused(until: laterReset))
+
+        windows.record(GitHubPointUsage(used: 3_990, resetAt: laterReset), now: now)
+        XCTAssertEqual(windows.usages.map(\.used), [4_100, 4_000], "A late response must not lower the count")
+
+        let next = GitHubPointUsage(used: 1, resetAt: laterReset.addingTimeInterval(3_600))
+        windows.record(next, now: laterReset)
+        XCTAssertEqual(windows.usages, [next], "Windows that have reset are dropped")
     }
 
     func testUsageComesFromTheUsedHeaderOrIsDerivedFromTheLimit() {

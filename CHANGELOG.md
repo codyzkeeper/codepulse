@@ -6,7 +6,7 @@
 - Pending reviews are read 20 pull requests per request instead of one at a time. A pull request GitHub cannot return no longer stops the ones after it from updating.
 - All configured labels are found with one search, split only when GitHub's query length or result limits require it. Every result is still checked against the pull request's current labels. Those checks now cover 100 pull requests per request instead of 20.
 - Assigned pull requests and labels refresh every minute instead of every 15 seconds, and the full sync runs every 15 minutes instead of every five. A failed full sync is retried after five minutes. The menu calls labels stale after three minutes and totals after 30.
-- Automatic refreshes slow down once 2,500 points are used in the hour and pause at 4,000 until GitHub resets the count. The menu says so calmly, and **Refresh** still works.
+- Automatic refreshes slow down once 2,500 points are used in the hour and pause at 4,000 until GitHub resets the count. GitHub can report more than one hourly count for the same user; the fullest one decides. The menu says so calmly, and **Refresh** still works.
 - **Refresh** now updates label notifications as well as totals.
 - The watch for a completed handoff lasts seven minutes instead of six, so the slower cadence does not miss events GitHub publishes late.
 - Pull requests to this repository now run the unit tests and a universal release build on GitHub Actions.

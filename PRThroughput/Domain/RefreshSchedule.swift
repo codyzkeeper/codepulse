@@ -25,6 +25,22 @@ struct GitHubPointUsage: Equatable, Sendable {
     }
 }
 
+/// GitHub can answer the same token from more than one hourly window, each with its
+/// own count and reset, so every window seen is kept until it resets.
+struct GitHubPointWindows: Equatable, Sendable {
+    private(set) var usages: [GitHubPointUsage] = []
+
+    mutating func record(_ usage: GitHubPointUsage, now: Date = Date()) {
+        // Concurrent responses can arrive out of order; a window's count only grows.
+        let used = usages.filter { $0.resetAt == usage.resetAt && $0.resetAt != nil }.map(\.used).max() ?? 0
+        usages.removeAll { open in
+            guard let resetAt = open.resetAt else { return true }
+            return resetAt == usage.resetAt || resetAt <= now
+        }
+        usages.append(GitHubPointUsage(used: max(used, usage.used), resetAt: usage.resetAt))
+    }
+}
+
 /// How eagerly Codepulse refreshes on its own. Tools with a 5,000-point limit are
 /// locked out once the shared count passes it, long before a client with a higher
 /// limit sees `remaining` reach zero, so the pace follows points used.
@@ -36,12 +52,14 @@ enum RefreshPace: Equatable, Sendable {
     static let slowedAtPointsUsed = 2_500
     static let pausedAtPointsUsed = 4_000
 
-    static func resolve(usage: GitHubPointUsage?, now: Date) -> Self {
-        guard let usage, usage.used >= slowedAtPointsUsed else { return .normal }
-        // Without a reset time a pause could never end, so only slow down.
-        guard let resetAt = usage.resetAt else { return .slowed }
-        guard resetAt > now else { return .normal }
-        return usage.used >= pausedAtPointsUsed ? .paused(until: resetAt) : .slowed
+    /// Follows the fullest open window, because the next request may land in any of them.
+    static func resolve(usages: [GitHubPointUsage], now: Date) -> Self {
+        let open = usages.filter { usage in usage.resetAt.map { $0 > now } ?? true }
+        // Without a reset time a pause could never end, so that window only slows down.
+        if let until = open.filter({ $0.used >= pausedAtPointsUsed }).compactMap(\.resetAt).max() {
+            return .paused(until: until)
+        }
+        return open.contains { $0.used >= slowedAtPointsUsed } ? .slowed : .normal
     }
 
     var isPaused: Bool {

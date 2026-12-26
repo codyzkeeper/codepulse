@@ -40,7 +40,7 @@ actor GitHubAPI {
     private var blockedUntil: Date?
     private(set) var rateState = GitHubRateState(remaining: nil, resetAt: nil)
     /// Points used in the GraphQL bucket. REST responses count separately and never change it.
-    private(set) var pointUsage: GitHubPointUsage?
+    private(set) var pointWindows = GitHubPointWindows()
     private(set) var notificationPollInterval: TimeInterval = 60
 
     init(token: String, session: URLSession? = nil, retryBaseDelay: TimeInterval = 0.5) {
@@ -592,7 +592,7 @@ actor GitHubAPI {
         request.httpBody = try JSONSerialization.data(withJSONObject: ["query": query, "variables": variables])
         let (data, response) = try await data(for: request)
         if let usage = (response as? HTTPURLResponse).flatMap(GitHubPointUsage.init(response:)) {
-            pointUsage = usage
+            pointWindows.record(usage)
         }
         try updateAndValidate(response: response, data: data)
         let errors = (try? decoder.decode(GraphQLErrors.self, from: data))?.errors ?? []

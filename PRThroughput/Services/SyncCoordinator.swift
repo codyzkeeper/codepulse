@@ -19,8 +19,8 @@ actor SyncCoordinator {
         try await api.labelCatalog(organization: organization)
     }
 
-    func pointUsage() async -> GitHubPointUsage? {
-        await api.pointUsage
+    func pointUsages() async -> [GitHubPointUsage] {
+        await api.pointWindows.usages
     }
 
     /// Recent timeline queries return a suffix whose positions restart at zero.
