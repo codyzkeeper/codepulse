@@ -9,6 +9,7 @@ actor SyncCoordinator {
     private let api: GitHubAPI
     private var priorityTimelineWatchUntil: [String: Date] = [:]
     private var assignedRefreshCount = 0
+    private static let timelineBatchSize = 20
 
     init(api: GitHubAPI) {
         self.api = api
@@ -16,6 +17,10 @@ actor SyncCoordinator {
 
     func labelCatalog(organization: String = "Keeper-Dating") async throws -> [GitHubLabelCatalogEntry] {
         try await api.labelCatalog(organization: organization)
+    }
+
+    func pointUsages() async -> [GitHubPointUsage] {
+        await api.pointWindows.usages
     }
 
     /// Recent timeline queries return a suffix whose positions restart at zero.
@@ -167,8 +172,9 @@ actor SyncCoordinator {
 
         // GitHub can publish the assignment and review-request timeline events shortly
         // after its search index reflects the assignee change. Keep recently removed PRs
-        // on a short watch so the complete handoff triple is not missed.
-        let watchDuration = HandoffMatcher.matchingWindow + 60
+        // on a short watch so the complete handoff triple is not missed. Two extra
+        // passes leave time for that lag after the last moment a handoff can complete.
+        let watchDuration = HandoffMatcher.matchingWindow + 2 * RefreshSchedule.passInterval
         for id in removedAuthoredIDs {
             priorityTimelineWatchUntil[id] = now.addingTimeInterval(watchDuration)
         }
@@ -177,7 +183,7 @@ actor SyncCoordinator {
         assignedRefreshCount += 1
         let pendingIDs = Set(previous.handoffs.lazy.filter { $0.outcome == .pending }.map(\.pullRequestID))
         var timelineIDs = Set(priorityTimelineWatchUntil.keys)
-        // Pending decisions do not need the 15-second assignment cadence; 30 seconds
+        // Pending decisions do not need the assignment cadence; every other pass
         // remains responsive while keeping GraphQL traffic bounded.
         if assignedRefreshCount.isMultiple(of: 2) {
             timelineIDs.formUnion(pendingIDs)
@@ -185,9 +191,11 @@ actor SyncCoordinator {
 
         var recentUpdates: [RecentPullRequestUpdate] = []
         var timelineError: Error?
-        for id in timelineIDs.sorted() {
+        for ids in timelineIDs.sorted().chunked(into: Self.timelineBatchSize) {
             do {
-                recentUpdates.append(try await api.recentTimeline(pullRequestID: id))
+                let batch = try await api.recentTimelines(pullRequestIDs: ids)
+                recentUpdates.append(contentsOf: batch.updates)
+                timelineError = timelineError ?? batch.error
             } catch GitHubAPIError.unauthorized {
                 throw GitHubAPIError.unauthorized
             } catch {
@@ -209,7 +217,7 @@ actor SyncCoordinator {
         let terminalIDs = Set(recentUpdates.lazy.filter { $0.mergedAt != nil || $0.state == "CLOSED" }.map(\.id))
         // A merge commonly follows an approval within minutes. Continue the cheap,
         // targeted timeline watch after a pending review becomes decided so the
-        // merged KPI and quiet merge signal do not wait for the five-minute crawl.
+        // merged KPI and quiet merge signal do not wait for the next full sync.
         for id in pendingIDs.subtracting(stillPendingIDs).subtracting(terminalIDs) {
             priorityTimelineWatchUntil[id] = max(
                 priorityTimelineWatchUntil[id] ?? .distantPast,
@@ -412,7 +420,7 @@ actor SyncCoordinator {
             : []
         // Search is the complete organization-wide discovery lane, but GitHub's
         // search index can lag behind a label mutation. Directly recheck a bounded
-        // hot set so recently active automation PRs update on the 15-second lane
+        // hot set so recently active automation PRs update on the action-label lane
         // without crawling every open PR in the organization.
         let candidateIDs = Self.actionCandidateIDs(snapshot: snapshot, priorItems: priorItems)
         let knownApplications = Dictionary(

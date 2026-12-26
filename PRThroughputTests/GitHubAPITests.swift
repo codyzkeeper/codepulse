@@ -785,13 +785,169 @@ final class GitHubAPITests: XCTestCase {
         XCTAssertEqual(result.pullRequests.first?.applications.first?.colorHex, "D93F0B")
     }
 
-    private func actionConfiguration() -> ActionNotificationConfiguration {
+    func testConfiguredLabelsAreDiscoveredWithOneSearchAndVerifiedDirectly() async throws {
+        let labels = (1...12).map { "label \($0)" }
+        let configuration = actionConfiguration(labels: labels)
+        let repository = "\(configuration.organization)/repo"
+        var searches: [String] = []
+        StubURLProtocol.handler = { request in
+            let (query, variables) = try StubURLProtocol.graphQLBody(of: request)
+            let payload: String
+            if query.contains("SearchPullRequests") {
+                searches.append(try XCTUnwrap(variables["query"] as? String))
+                let isFirstPage = variables["cursor"] == nil
+                let node = Self.searchNode(id: isFirstPage ? "PR_1" : "PR_2", repository: repository)
+                payload = #"{"data":{"search":{"issueCount":2,"pageInfo":{"hasNextPage":\#(isFirstPage),"endCursor":"next"},"nodes":[\#(node)]}}}"#
+            } else if query.contains("query ActionPullRequests(") {
+                XCTAssertEqual(variables["ids"] as? [String], ["PR_1", "PR_2"])
+                payload = #"{"data":{"nodes":[\#(Self.actionNode(id: "PR_1", label: "label 3", repository: repository)),\#(Self.actionNode(id: "PR_2", label: "label 12", repository: repository))]}}"#
+            } else {
+                payload = Self.emptyActionTimeline
+            }
+            return Self.graphQLResponse(request, payload)
+        }
+        let api = GitHubAPI(token: "test", session: stubSession())
+
+        let result = try await api.actionPullRequests(configuration: configuration, candidateIDs: [])
+
+        XCTAssertEqual(searches.count, 2, "One search, read over two pages")
+        XCTAssertEqual(Set(searches), [try configuration.searchQuery(labels: labels)])
+        XCTAssertEqual(result.pullRequests.flatMap(\.applications).map(\.labelKey).sorted(), ["label 12", "label 3"])
+        XCTAssertEqual(result.searchDisagreementCount, 0)
+    }
+
+    func testCombinedLabelSearchSplitsWhenResultsAreIncomplete() async throws {
+        let configuration = actionConfiguration(labels: ["one", "two", "three"])
+        let repository = "\(configuration.organization)/repo"
+        var searches: [String] = []
+        StubURLProtocol.handler = { request in
+            let (query, variables) = try StubURLProtocol.graphQLBody(of: request)
+            guard query.contains("SearchPullRequests") else {
+                return Self.graphQLResponse(request, query.contains("query ActionPullRequests(")
+                    ? #"{"data":{"nodes":[\#(Self.actionNode(id: "PR_1", label: "one", repository: repository))]}}"#
+                    : Self.emptyActionTimeline)
+            }
+            let search = try XCTUnwrap(variables["query"] as? String)
+            searches.append(search)
+            let isCombined = search.contains(",")
+            let node = Self.searchNode(id: "PR_1", repository: repository)
+            return Self.graphQLResponse(request, #"{"data":{"search":{"issueCount":\#(isCombined ? 1_500 : 1),"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[\#(node)]}}}"#)
+        }
+        let api = GitHubAPI(token: "test", session: stubSession())
+
+        let result = try await api.actionPullRequests(configuration: configuration, candidateIDs: [])
+
+        XCTAssertEqual(result.pullRequests.map(\.id), ["PR_1"])
+        XCTAssertEqual(searches, try [["one", "two", "three"], ["one"], ["two", "three"], ["two"], ["three"]]
+            .map { try configuration.searchQuery(labels: $0) })
+    }
+
+    func testRecentTimelinesKeepResolvedPullRequestsAndReportTheRest() async throws {
+        StubURLProtocol.handler = { request in
+            let (query, variables) = try StubURLProtocol.graphQLBody(of: request)
+            XCTAssertTrue(query.contains("query PullRequestRecentTimelines("))
+            XCTAssertEqual(variables["ids"] as? [String], ["a", "gone", "partial", "d"])
+            return Self.graphQLResponse(request, #"{"data":{"nodes":[\#(Self.recentNode(eventID: "event-a")),null,\#(Self.recentNode(eventID: "event-partial")),\#(Self.recentNode(eventID: "event-d"))]},"errors":[{"type":"NOT_FOUND","path":["nodes",1],"message":"Could not resolve to a node"},{"path":["nodes",2,"timelineItems"],"message":"Something went wrong"}]}"#)
+        }
+        let api = GitHubAPI(token: "test", session: stubSession())
+
+        let batch = try await api.recentTimelines(pullRequestIDs: ["a", "gone", "partial", "d"])
+
+        XCTAssertEqual(batch.updates.map(\.id), ["a", "d"])
+        XCTAssertEqual(batch.updates.flatMap(\.events).map(\.id), ["event-a", "event-d"])
+        XCTAssertEqual(batch.updates.flatMap(\.events).map(\.pullRequestID), ["a", "d"])
+        XCTAssertEqual(batch.error?.localizedDescription, "Could not resolve to a node")
+    }
+
+    func testRecentTimelinesFailWhenTheResponseCannotBeMatchedToTheRequest() async {
+        let payloads = [
+            #"{"data":{"nodes":[]}}"#,
+            #"{"data":null,"errors":[{"message":"Something went wrong"}]}"#,
+            #"{"data":{"nodes":[\#(Self.recentNode(eventID: "event"))]},"errors":[{"message":"No path"}]}"#
+        ]
+        for payload in payloads {
+            StubURLProtocol.handler = { request in Self.graphQLResponse(request, payload) }
+            let api = GitHubAPI(token: "test", session: stubSession())
+            do {
+                _ = try await api.recentTimelines(pullRequestIDs: ["a"])
+                XCTFail("Expected failure for \(payload)")
+            } catch is GitHubAPIError {
+                // Expected.
+            } catch {
+                XCTFail("Unexpected error: \(error)")
+            }
+        }
+    }
+
+    func testRecentTimelinesReportAMissingNodeWithoutAnErrorAndSkipEmptyRequests() async throws {
+        var requests = 0
+        StubURLProtocol.handler = { request in
+            requests += 1
+            return Self.graphQLResponse(request, #"{"data":{"nodes":[{}]}}"#)
+        }
+        let api = GitHubAPI(token: "test", session: stubSession())
+
+        let empty = try await api.recentTimelines(pullRequestIDs: [])
+        XCTAssertNil(empty.error)
+        XCTAssertEqual(requests, 0)
+
+        let batch = try await api.recentTimelines(pullRequestIDs: ["not-a-pull-request"])
+        XCTAssertTrue(batch.updates.isEmpty)
+        XCTAssertNotNil(batch.error)
+    }
+
+    func testPointUsageTracksGraphQLOnlyIncludingRejectedRequests() async throws {
+        var used = 2_600
+        StubURLProtocol.handler = { request in
+            let isGraphQL = request.url?.path == "/graphql"
+            let response = HTTPURLResponse(
+                url: request.url!, statusCode: used == 5_000 && isGraphQL ? 403 : 200, httpVersion: nil,
+                headerFields: [
+                    "x-ratelimit-used": isGraphQL ? String(used) : "17",
+                    "x-ratelimit-remaining": String(5_000 - used), "x-ratelimit-reset": "4000000000"
+                ]
+            )!
+            return (response, Data((isGraphQL
+                ? #"{"message":"API rate limit exceeded","data":{"viewer":{"id":"viewer","login":"me"}}}"#
+                : "[]").utf8))
+        }
+        let api = GitHubAPI(token: "test", session: stubSession())
+        let reset = Date(timeIntervalSince1970: 4_000_000_000)
+
+        _ = try await api.viewer()
+        _ = try await api.notifications(since: nil)
+        let afterREST = await api.pointWindows.usages
+        XCTAssertEqual(afterREST, [GitHubPointUsage(used: 2_600, resetAt: reset)])
+
+        used = 5_000
+        _ = try? await api.viewer()
+        let afterRejection = await api.pointWindows.usages
+        XCTAssertEqual(afterRejection, [GitHubPointUsage(used: 5_000, resetAt: reset)])
+    }
+
+    private static let emptyActionTimeline = #"{"data":{"node":{"timelineItems":{"pageInfo":{"hasNextPage":false,"endCursor":null,"hasPreviousPage":false,"startCursor":null},"nodes":[]}}}}"#
+
+    private static func graphQLResponse(_ request: URLRequest, _ payload: String) -> (HTTPURLResponse, Data) {
+        (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
+    }
+
+    private static func searchNode(id: String, repository: String) -> String {
+        #"{"__typename":"PullRequest","id":"\#(id)","number":1,"title":"Test","url":"https://github.com/\#(repository)/pull/1","createdAt":"2026-08-01T00:00:00Z","updatedAt":"2026-08-11T00:00:00Z","isDraft":false,"state":"OPEN","mergedAt":null,"closedAt":null,"author":null,"repository":{"nameWithOwner":"\#(repository)"}}"#
+    }
+
+    private static func actionNode(id: String, label: String, repository: String) -> String {
+        #"{"id":"\#(id)","number":1,"title":"Test","url":"https://github.com/\#(repository)/pull/1","updatedAt":"2026-08-11T00:00:00Z","state":"OPEN","isDraft":false,"repository":{"nameWithOwner":"\#(repository)"},"labels":{"pageInfo":{"hasNextPage":false,"endCursor":null,"hasPreviousPage":false,"startCursor":null},"nodes":[{"id":"LABEL_\#(label)","name":"\#(label)","color":"B60205"}]}}"#
+    }
+
+    private static func recentNode(eventID: String) -> String {
+        #"{"updatedAt":"2026-08-11T00:00:00Z","isDraft":false,"state":"OPEN","mergedAt":null,"closedAt":null,"timelineItems":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"__typename":"ReadyForReviewEvent","id":"\#(eventID)","createdAt":"2026-08-10T00:00:00Z"}]}}"#
+    }
+
+    private func actionConfiguration(labels: [String] = ["action needed"]) -> ActionNotificationConfiguration {
         ActionNotificationConfiguration(
             schemaVersion: ActionNotificationConfiguration.schemaVersion,
             organization: "Keeper-Dating",
-            rules: [
-                ActionLabelRuleConfiguration(labelName: "action needed")
-            ]
+            rules: labels.map { ActionLabelRuleConfiguration(labelName: $0) }
         )
     }
 
@@ -824,4 +980,18 @@ final class StubURLProtocol: URLProtocol, @unchecked Sendable {
     }
 
     override func stopLoading() {}
+
+    static func graphQLBody(of request: URLRequest) throws -> (query: String, variables: [String: Any]) {
+        var body = request.httpBody ?? Data()
+        if let stream = request.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var buffer = [UInt8](repeating: 0, count: 4_096)
+            while case let count = stream.read(&buffer, maxLength: buffer.count), count > 0 {
+                body.append(buffer, count: count)
+            }
+        }
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        return (try XCTUnwrap(object["query"] as? String), object["variables"] as? [String: Any] ?? [:])
+    }
 }

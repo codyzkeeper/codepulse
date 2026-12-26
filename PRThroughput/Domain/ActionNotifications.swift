@@ -68,6 +68,7 @@ enum ActionConfigurationError: LocalizedError, Equatable {
 struct ActionNotificationConfiguration: Codable, Equatable, Sendable {
     static let schemaVersion = 3
     static let storageKey = "notification.actionLabels.configuration.v1"
+    static let maximumSearchQueryLength = MetricRepositoryExclusions.maximumSearchQueryLength
 
     let schemaVersion: Int
     var organization: String
@@ -113,14 +114,35 @@ struct ActionNotificationConfiguration: Codable, Equatable, Sendable {
         return copy
     }
 
-    func searchQuery(for rule: ActionLabelRuleConfiguration) throws -> String {
-        let valid = try validated()
-        guard let rule = valid.rules.first(where: { $0.id == rule.id }) else {
-            throw ActionConfigurationError.invalidLabel
+    /// Finds open pull requests carrying any of the labels; GitHub reads a
+    /// comma-separated `label:` list as OR.
+    func searchQuery(labels: [String]) throws -> String {
+        let organization = try validated().organization
+        let quoted = labels.map { label in
+            let escaped = label.replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            return "\"\(escaped)\""
         }
-        let escaped = rule.labelName.replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        return "org:\(valid.organization) is:pr is:open label:\"\(escaped)\""
+        return "org:\(organization) is:pr is:open label:\(quoted.joined(separator: ","))"
+    }
+
+    /// Splits the configured labels into as few searches as GitHub's query length
+    /// limit allows. A label that needs escaping is searched alone so that it can
+    /// never change how the other labels in its list are read.
+    func searchLabelGroups() throws -> [[String]] {
+        var alone: [[String]] = []
+        var groups: [[String]] = []
+        for label in try validated().enabledRules.map(\.labelName) {
+            if label.contains(where: { $0 == "\"" || $0 == "\\" }) {
+                alone.append([label])
+            } else if let group = groups.last,
+                      try searchQuery(labels: group + [label]).count <= Self.maximumSearchQueryLength {
+                groups[groups.count - 1].append(label)
+            } else {
+                groups.append([label])
+            }
+        }
+        return groups + alone
     }
 
     var revision: String {

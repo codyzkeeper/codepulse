@@ -27,6 +27,18 @@ Use **Metric repositories** in Settings to leave a repository's pull requests ou
 
 Configure any number of action labels in Settings by choosing from the live label catalog for the `Keeper-Dating` organization. Each selected label can use Loud, Persistent, or Quiet notification behavior. GitHub's current labels and per-repository colors are authoritative: adding a configured label creates the corresponding notification, feed row, and colored menu-bar dot when applicable; removing it or closing the PR removes that state. Multiple labels consolidate into one PR row, with the strongest level determining the row's presentation. Seeing the row, opening it, opening all listed PRs, or opening its macOS notification clears the dot while leaving the row visible; only GitHub label removal or PR closure removes it. A configured label that is temporarily absent from the catalog remains configured and is shown as unavailable until it returns.
 
+## Refreshing and GitHub API use
+
+GitHub counts API points per user, so Codepulse shares one hourly allowance with every other tool signed in as you. It refreshes on its own as follows:
+
+| GraphQL points used this hour | Assigned PRs and labels | Full sync |
+| --- | --- | --- |
+| Under 2,500 | Every minute | Every 15 minutes |
+| 2,500 to 3,999 | Every 5 minutes | Every 30 minutes |
+| 4,000 or more | Paused until the hourly reset | Paused until the hourly reset |
+
+The menu shows when refreshes are slowed or paused. **Refresh** updates everything at any time, as long as GitHub still accepts requests.
+
 ## Configure GitHub authentication
 
 1. In GitHub, open **Settings → Developer settings → OAuth Apps → New OAuth App**.

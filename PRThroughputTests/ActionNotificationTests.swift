@@ -15,18 +15,55 @@ final class ActionNotificationTests: XCTestCase {
         configuration.rules = [ActionLabelRuleConfiguration(labelName: "owner: decide")]
 
         XCTAssertNoThrow(try configuration.validated())
-        let query = try configuration.searchQuery(for: configuration.rules[0])
+        let query = try configuration.searchQuery(labels: [configuration.rules[0].labelName])
         XCTAssertEqual(query, "org:Keeper-Dating is:pr is:open label:\"owner: decide\"")
         XCTAssertFalse(query.contains(#"\""#), "GitHub search quotes must not contain literal escape slashes")
 
         configuration.rules = [ActionLabelRuleConfiguration(labelName: "owner: \"decide\" \\\\ now")]
         XCTAssertNoThrow(try configuration.validated())
-        let escapedQuery = try configuration.searchQuery(for: configuration.rules[0])
+        let escapedQuery = try configuration.searchQuery(labels: [configuration.rules[0].labelName])
         XCTAssertTrue(escapedQuery.contains(#"owner: \"decide\""#))
         XCTAssertTrue(escapedQuery.contains(#"\\\\ now"#))
 
         configuration.organization = "Bad Organization\norg:other"
         XCTAssertThrowsError(try configuration.validated())
+    }
+
+    func testLabelsShareOneSearchInPriorityOrder() throws {
+        var configuration = configured()
+        configuration.rules = ["owner: decide", "ready, set", "bug"].map { ActionLabelRuleConfiguration(labelName: $0) }
+
+        let groups = try configuration.searchLabelGroups()
+
+        XCTAssertEqual(groups, [["owner: decide", "ready, set", "bug"]])
+        XCTAssertTrue(try configuration.searchQuery(labels: groups[0])
+            .hasSuffix(#" is:pr is:open label:"owner: decide","ready, set","bug""#))
+    }
+
+    func testManyLabelsSplitIntoSearchesWithinTheLengthLimitWithoutLosingAny() throws {
+        var configuration = configured()
+        let labels = (1...40).map { "owner: configured label number \($0)" }
+            + [String(repeating: "x", count: 100), String(repeating: "é", count: 100)]
+        configuration.rules = labels.map { ActionLabelRuleConfiguration(labelName: $0) }
+
+        let groups = try configuration.searchLabelGroups()
+
+        XCTAssertEqual(groups.flatMap { $0 }, labels)
+        XCTAssertLessThan(groups.count, 12)
+        for group in groups {
+            XCTAssertLessThanOrEqual(try configuration.searchQuery(labels: group).count, 256)
+        }
+    }
+
+    func testLabelsThatNeedEscapingAreSearchedAlone() throws {
+        var configuration = configured()
+        configuration.rules = ["first", #"say "go""#, #"back\slash"#, "last"]
+            .map { ActionLabelRuleConfiguration(labelName: $0) }
+
+        XCTAssertEqual(
+            try configuration.searchLabelGroups(),
+            [["first", "last"], [#"say "go""#], [#"back\slash"#]]
+        )
     }
 
     func testConfigurationPersistsAtomicallyAndRevisionIsCanonical() throws {
@@ -118,7 +155,7 @@ final class ActionNotificationTests: XCTestCase {
 
         XCTAssertEqual(NotificationLevel.persistent.priority, 1)
         XCTAssertEqual(
-            try configuration.searchQuery(for: configuration.rules[0]),
+            try configuration.searchQuery(labels: [configuration.rules[0].labelName]),
             "org:Keeper-Dating is:pr is:open label:\"owner: mergeable\""
         )
     }

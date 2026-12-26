@@ -6,6 +6,10 @@ import Foundation
 final class AppModel: ObservableObject {
     enum SyncHealth: Equatable {
         case reconciled
+        /// Up to date, but refreshing less often to save shared GitHub points.
+        case slowed
+        /// Automatic refreshes are on hold to save shared GitHub points.
+        case paused(until: Date)
         case actionError
         case syncError
         case stale
@@ -18,11 +22,6 @@ final class AppModel: ObservableObject {
         case connecting
         case authorizing
         case connected
-    }
-
-    enum ScheduledRefresh: Equatable {
-        case assignedOnly
-        case full
     }
 
     @Published var connectionState: ConnectionState = .disconnected
@@ -41,6 +40,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var isLoadingLabelCatalog = false
     @Published private(set) var labelCatalogError: String?
     @Published private(set) var isDataVerified = false
+    @Published var refreshPace: RefreshPace = .normal
     @Published private(set) var isPopoverPresented = false
     @Published var oauthClientID: String {
         didSet { UserDefaults.standard.set(oauthClientID, forKey: "github.oauthClientID") }
@@ -65,6 +65,9 @@ final class AppModel: ObservableObject {
     private var activeSyncID: UUID?
     private var activeActionSyncID: UUID?
     private var labelCatalogSessionID: UUID?
+    private var lastFullRefresh: (startedAt: ContinuousClock.Instant, succeeded: Bool)?
+    private var lastAssignedRefresh: ContinuousClock.Instant?
+    private var lastActionRefresh: ContinuousClock.Instant?
     private var hasStarted = false
     private var isFullRefreshRequested = false
 
@@ -183,17 +186,6 @@ final class AppModel: ObservableObject {
             }
     }
 
-    var isStale: Bool {
-        guard let last = snapshot?.metadata.lastSuccessfulSync else { return false }
-        return Date().timeIntervalSince(last) > 600
-    }
-
-    var isActionSyncStale: Bool {
-        guard actionConfiguration.isConfigured else { return false }
-        guard let last = snapshot?.metadata.lastSuccessfulActionLabelSync else { return true }
-        return Date().timeIntervalSince(last) > 60
-    }
-
     var syncHealth: SyncHealth {
         Self.resolveSyncHealth(
             dataVerified: isDataVerified,
@@ -202,6 +194,7 @@ final class AppModel: ObservableObject {
             actionConfigured: actionConfiguration.isConfigured,
             actionError: snapshot?.metadata.lastActionLabelError,
             syncError: snapshot?.metadata.lastError,
+            pace: refreshPace,
             now: Date()
         )
     }
@@ -210,6 +203,12 @@ final class AppModel: ObservableObject {
         switch syncHealth {
         case .reconciled:
             return "Source facts and all displayed metric equations passed reconciliation checks."
+        case .slowed:
+            return "Your GitHub account has used over half of its shared hourly API points, so Codepulse is refreshing less often until they reset. Totals are reconciled. Choose Refresh to update now."
+        case let .paused(until):
+            let explanation = Self.pausedExplanation(until: until)
+            let lastError = snapshot?.metadata.lastActionLabelError ?? snapshot?.metadata.lastError
+            return lastError.map { "\(explanation) The last refresh reported: \($0)" } ?? explanation
         case .actionError:
             let detail = snapshot?.metadata.lastActionLabelError ?? "The GitHub label notification refresh failed."
             return "GitHub label notifications are showing the last verified state until refresh succeeds. \(detail)"
@@ -229,20 +228,26 @@ final class AppModel: ObservableObject {
         actionConfigured: Bool,
         actionError: String?,
         syncError: String?,
-        now: Date,
-        fullSyncStaleAfter: TimeInterval = 600,
-        actionSyncStaleAfter: TimeInterval = 60
+        pace: RefreshPace = .normal,
+        now: Date
     ) -> SyncHealth {
+        // While paused nothing retries by design, so an earlier failure or old data
+        // is expected and is not presented as a new problem.
+        if case let .paused(until) = pace, dataVerified { return .paused(until: until) }
         if actionError != nil { return .actionError }
         if syncError != nil { return .syncError }
         guard dataVerified else { return .unverified }
         guard let fullSyncDate,
-              now.timeIntervalSince(fullSyncDate) <= fullSyncStaleAfter else { return .stale }
+              now.timeIntervalSince(fullSyncDate) <= RefreshSchedule.fullStaleAfter(at: pace) else { return .stale }
         if actionConfigured {
             guard let actionSyncDate,
-                  now.timeIntervalSince(actionSyncDate) <= actionSyncStaleAfter else { return .stale }
+                  now.timeIntervalSince(actionSyncDate) <= RefreshSchedule.quickStaleAfter(at: pace) else { return .stale }
         }
-        return .reconciled
+        return pace == .slowed ? .slowed : .reconciled
+    }
+
+    nonisolated static func pausedExplanation(until date: Date) -> String {
+        "Your GitHub account has used most of its shared hourly API points, so Codepulse paused automatic refreshes until \(date.formatted(date: .omitted, time: .shortened)) to leave room for your other GitHub tools. Choose Refresh to update now."
     }
 
     func start() async {
@@ -377,9 +382,19 @@ final class AppModel: ObservableObject {
         connectionState = .disconnected
     }
 
+    /// Refreshes everything the user can see, even while automatic refreshes are paused.
+    func refreshNow() async {
+        await refresh()
+        await refreshActionsOnly()
+        await updateRefreshPace()
+    }
+
     func refresh() async {
         guard let coordinator, let sessionID = activeSessionID, let syncID = beginSync() else { return }
         defer { endSync(syncID) }
+        let startedAt = ContinuousClock.now
+        lastFullRefresh = (startedAt, succeeded: false)
+        lastAssignedRefresh = startedAt
         errorMessage = nil
         isFullRefreshRequested = false
         let previous = snapshot
@@ -404,6 +419,7 @@ final class AppModel: ObservableObject {
             try SnapshotReconciler.requireValid(merged, actionConfiguration: actionConfiguration)
             try snapshotStore?.save(merged)
             snapshot = merged
+            lastFullRefresh = (startedAt, succeeded: true)
             isDataVerified = true
             authorizationRejections.reset()
             if !isFullRefreshRequested { restoringRepositories = [] }
@@ -468,7 +484,13 @@ final class AppModel: ObservableObject {
 
     func setPopoverPresented(_ presented: Bool) {
         isPopoverPresented = presented
-        if presented { Task { await refreshAssignedOnly() } }
+        guard presented else { return }
+        Task {
+            await updateRefreshPace()
+            guard !refreshPace.isPaused else { return }
+            await refreshAssignedOnly()
+            await updateRefreshPace()
+        }
     }
 
     func acknowledgeAll() {
@@ -572,7 +594,7 @@ final class AppModel: ObservableObject {
         // If one action refresh is already in flight, the next call is skipped by
         // the single-flight guard. Retry once when the saved revision changed so
         // the newest configuration is refreshed immediately instead of waiting
-        // for the 15-second background cadence.
+        // for the next background pass.
         let savedRevision = configuration.revision
         Task { [weak self] in
             guard let self else { return }
@@ -667,6 +689,7 @@ final class AppModel: ObservableObject {
         labelCatalogSessionID = nil
         labelCatalogError = nil
         isDataVerified = false
+        refreshPace = .normal
         transientKind = nil
         errorMessage = signOutErrors.isEmpty ? nil : "Sign-out cleanup was incomplete: \(signOutErrors.joined(separator: " "))"
         deviceAuthorization = nil
@@ -724,10 +747,15 @@ final class AppModel: ObservableObject {
         await notifications.requestAuthorizationIfNeeded()
         await refreshNotificationAuthorizationStatus()
         guard activeSessionID == sessionID else { return }
-        await refresh()
-        guard activeSessionID == sessionID else { return }
-        await refreshActionsOnly()
-        guard activeSessionID == sessionID else { return }
+        lastFullRefresh = nil
+        lastAssignedRefresh = nil
+        lastActionRefresh = nil
+        await updateRefreshPace()
+        // Verified cached totals can wait out a pause; an empty dashboard cannot.
+        if snapshot == nil || !refreshPace.isPaused {
+            await refreshNow()
+            guard activeSessionID == sessionID else { return }
+        }
         Task { @MainActor [weak self] in
             await self?.refreshLabelCatalog()
         }
@@ -738,15 +766,10 @@ final class AppModel: ObservableObject {
     private func startRefreshLoop() {
         refreshLoop?.cancel()
         refreshLoop = Task { [weak self] in
-            var tick = 0
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(15))
+                try? await Task.sleep(for: .seconds(RefreshSchedule.passInterval))
                 guard !Task.isCancelled else { return }
-                tick += 1
-                switch Self.scheduledRefresh(atTick: tick, hasSnapshot: self?.snapshot != nil) {
-                case .full: await self?.refresh()
-                case .assignedOnly: await self?.refreshAssignedOnly()
-                }
+                await self?.runScheduledRefresh()
             }
         }
     }
@@ -755,28 +778,68 @@ final class AppModel: ObservableObject {
         actionRefreshLoop?.cancel()
         actionRefreshLoop = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(15))
+                try? await Task.sleep(for: .seconds(RefreshSchedule.passInterval))
                 guard !Task.isCancelled else { return }
-                await self?.refreshActionsOnly()
+                await self?.runScheduledActionRefresh()
             }
         }
+    }
+
+    func runScheduledRefresh() async {
+        guard let pace = await currentRefreshPace() else { return }
+        switch RefreshSchedule.next(
+            pace: pace,
+            hasSnapshot: snapshot != nil,
+            sinceFull: Self.elapsed(since: lastFullRefresh?.startedAt),
+            fullSucceeded: lastFullRefresh?.succeeded ?? false,
+            sinceAssigned: Self.elapsed(since: lastAssignedRefresh)
+        ) {
+        case .full: await refresh()
+        case .assignedOnly: await refreshAssignedOnly()
+        case nil: return await updateRefreshPace()
+        }
+        await finishScheduledRefresh()
+    }
+
+    func runScheduledActionRefresh() async {
+        guard let pace = await currentRefreshPace() else { return }
+        guard RefreshSchedule.isQuickRefreshDue(pace: pace, elapsed: Self.elapsed(since: lastActionRefresh)) else {
+            return await updateRefreshPace()
+        }
+        await refreshActionsOnly()
+        await finishScheduledRefresh()
+    }
+
+    private func finishScheduledRefresh() async {
+        await updateRefreshPace()
+        // Nothing will retry until the reset, so the calm paused status replaces an
+        // error this pass left behind. Errors from a manual refresh stay visible.
+        if refreshPace.isPaused { errorMessage = nil }
+    }
+
+    private func currentRefreshPace() async -> RefreshPace? {
+        guard let coordinator else { return nil }
+        return RefreshPace.resolve(usages: await coordinator.pointUsages(), now: Date())
+    }
+
+    private func updateRefreshPace() async {
+        guard let pace = await currentRefreshPace(), pace != refreshPace else { return }
+        refreshPace = pace
+    }
+
+    private static func elapsed(since instant: ContinuousClock.Instant?) -> TimeInterval {
+        guard let instant else { return .infinity }
+        return instant.duration(to: .now) / .seconds(1)
     }
 
     private func refreshNotificationAuthorizationStatus() async {
         notificationAuthorizationStatus = await notifications.authorizationStatusDescription()
     }
 
-    /// Until the first snapshot exists only a full refresh can make progress,
-    /// so it retries every tick instead of waiting for the five-minute cycle.
-    nonisolated static func scheduledRefresh(atTick tick: Int, hasSnapshot: Bool) -> ScheduledRefresh {
-        guard hasSnapshot else { return .full }
-        guard tick > 0 else { return .assignedOnly }
-        return tick.isMultiple(of: 20) ? .full : .assignedOnly
-    }
-
     private func refreshAssignedOnly() async {
         guard let coordinator, let snapshot, let sessionID = activeSessionID, let syncID = beginSync() else { return }
         defer { endSync(syncID) }
+        lastAssignedRefresh = .now
         do {
             let result = try await coordinator.refreshAssigned(
                 previous: snapshot,
@@ -812,6 +875,7 @@ final class AppModel: ObservableObject {
               activeActionSyncID == nil else { return }
         let syncID = UUID()
         activeActionSyncID = syncID
+        lastActionRefresh = .now
         defer {
             if activeActionSyncID == syncID { activeActionSyncID = nil }
         }

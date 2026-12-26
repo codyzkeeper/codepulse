@@ -83,6 +83,13 @@ struct MenuPopoverView: View {
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 300)
+                if case let .paused(until) = model.refreshPace, !model.isSyncing {
+                    Text(AppModel.pausedExplanation(until: until))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 330)
+                }
                 if let error = model.errorMessage {
                     Label(error, systemImage: "exclamationmark.triangle")
                         .font(.caption)
@@ -105,8 +112,8 @@ struct MenuPopoverView: View {
     }
 
     private var dashboard: some View {
-        // Keep every card on the same verified source boundary. The 15-second
-        // assigned/action lanes must not silently move a five-minute metric window.
+        // Keep every card on the same verified source boundary. The assigned and
+        // action lanes must not silently move the full-sync metric window.
         let asOf = model.snapshot?.metadata.lastSuccessfulSync ?? Date()
         let metrics = model.snapshot?.windowMetrics(range: model.selectedRange, asOf: asOf)
             ?? .empty(range: model.selectedRange, asOf: asOf)
@@ -231,13 +238,23 @@ struct MenuPopoverView: View {
                 if let date = model.snapshot?.metadata.lastSuccessfulSync {
                     Text(fullSyncText(date))
                         .font(.caption2)
-                        .foregroundStyle(model.syncHealth == .reconciled ? Color.secondary : Color.orange)
+                        .foregroundStyle(fullSyncColor)
                 }
                 switch model.syncHealth {
                 case .reconciled:
                     Label("Reconciled", systemImage: "checkmark.seal.fill")
                         .font(.caption2)
                         .foregroundStyle(.green)
+                        .help(model.syncHealthHelp)
+                case .slowed:
+                    Label("Refreshing less often", systemImage: "clock")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .help(model.syncHealthHelp)
+                case let .paused(until):
+                    Label("Paused until \(until.formatted(date: .omitted, time: .shortened))", systemImage: "pause.circle")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                         .help(model.syncHealthHelp)
                 case .actionError:
                     Label("Action sync failed", systemImage: "exclamationmark.triangle.fill")
@@ -408,7 +425,7 @@ struct MenuPopoverView: View {
     private func footer(showsRefresh: Bool) -> some View {
         HStack {
             if showsRefresh {
-                Button { Task { await model.refresh() } } label: { Label("Refresh", systemImage: "arrow.clockwise") }
+                Button { Task { await model.refreshNow() } } label: { Label("Refresh", systemImage: "arrow.clockwise") }
                     .disabled(model.isSyncing)
             }
             Spacer()
@@ -421,6 +438,13 @@ struct MenuPopoverView: View {
                 .accessibilityLabel("Quit Codepulse")
         }
         .padding(12)
+    }
+
+    private var fullSyncColor: Color {
+        switch model.syncHealth {
+        case .reconciled, .slowed, .paused: .secondary
+        case .actionError, .syncError, .stale, .unverified: .orange
+        }
     }
 
     private func fullSyncText(_ date: Date) -> String {

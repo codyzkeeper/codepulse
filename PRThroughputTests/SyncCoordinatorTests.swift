@@ -7,18 +7,6 @@ final class SyncCoordinatorTests: XCTestCase {
         super.tearDown()
     }
 
-    func testRefreshCadenceRunsAssignedEveryFifteenSecondsAndFullEveryFiveMinutes() {
-        XCTAssertEqual(AppModel.scheduledRefresh(atTick: 1, hasSnapshot: true), .assignedOnly)
-        XCTAssertEqual(AppModel.scheduledRefresh(atTick: 19, hasSnapshot: true), .assignedOnly)
-        XCTAssertEqual(AppModel.scheduledRefresh(atTick: 20, hasSnapshot: true), .full)
-        XCTAssertEqual(AppModel.scheduledRefresh(atTick: 40, hasSnapshot: true), .full)
-    }
-
-    func testInitialSyncRetriesFullRefreshEveryTickUntilASnapshotExists() {
-        XCTAssertEqual(AppModel.scheduledRefresh(atTick: 1, hasSnapshot: false), .full)
-        XCTAssertEqual(AppModel.scheduledRefresh(atTick: 7, hasSnapshot: false), .full)
-    }
-
     func testOnlyUnauthorizedFailuresInvalidateTheSession() {
         XCTAssertTrue(AppModel.shouldDisconnect(after: GitHubAPIError.unauthorized))
         XCTAssertFalse(AppModel.shouldDisconnect(after: GitHubAPIError.rateLimited(resetAt: nil)))
@@ -45,7 +33,7 @@ final class SyncCoordinatorTests: XCTestCase {
         let health = AppModel.resolveSyncHealth(
             dataVerified: true,
             fullSyncDate: now,
-            actionSyncDate: now.addingTimeInterval(-61),
+            actionSyncDate: now.addingTimeInterval(-181),
             actionConfigured: true,
             actionError: nil,
             syncError: nil,
@@ -59,8 +47,8 @@ final class SyncCoordinatorTests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_700_000_000)
         let health = AppModel.resolveSyncHealth(
             dataVerified: true,
-            fullSyncDate: now.addingTimeInterval(-599),
-            actionSyncDate: now.addingTimeInterval(-59),
+            fullSyncDate: now.addingTimeInterval(-900),
+            actionSyncDate: now.addingTimeInterval(-60),
             actionConfigured: true,
             actionError: nil,
             syncError: nil,
@@ -187,12 +175,12 @@ final class SyncCoordinatorTests: XCTestCase {
             if query.contains("SearchPullRequests") {
                 payload = #"{"data":{"search":{"issueCount":0,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}"#
             } else {
-                XCTAssertTrue(query.contains("PullRequestRecentTimeline"))
+                XCTAssertTrue(query.contains("PullRequestRecentTimelines"))
                 timelineRequestCount += 1
                 let review = includeDecision
                     ? #",{"__typename":"PullRequestReview","id":"review","submittedAt":"\#(reviewedAt)","state":"CHANGES_REQUESTED","author":{"__typename":"User","id":"reviewer","login":"alice"}}"#
                     : ""
-                payload = #"{"data":{"node":{"updatedAt":"\#(requestedAt)","isDraft":false,"state":"OPEN","mergedAt":null,"closedAt":null,"timelineItems":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"__typename":"UnassignedEvent","id":"unassigned","createdAt":"\#(unassignedAt)","assignee":{"__typename":"User","id":"viewer","login":"me"}},{"__typename":"AssignedEvent","id":"assigned","createdAt":"\#(assignedAt)","assignee":{"__typename":"User","id":"reviewer","login":"alice"}},{"__typename":"ReviewRequestedEvent","id":"requested","createdAt":"\#(requestedAt)","requestedReviewer":{"__typename":"User","id":"reviewer","login":"alice"}}\#(review)]}}}}"#
+                payload = #"{"data":{"nodes":[{"updatedAt":"\#(requestedAt)","isDraft":false,"state":"OPEN","mergedAt":null,"closedAt":null,"timelineItems":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"__typename":"UnassignedEvent","id":"unassigned","createdAt":"\#(unassignedAt)","assignee":{"__typename":"User","id":"viewer","login":"me"}},{"__typename":"AssignedEvent","id":"assigned","createdAt":"\#(assignedAt)","assignee":{"__typename":"User","id":"reviewer","login":"alice"}},{"__typename":"ReviewRequestedEvent","id":"requested","createdAt":"\#(requestedAt)","requestedReviewer":{"__typename":"User","id":"reviewer","login":"alice"}}\#(review)]}}]}}"#
             }
             return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
         }
@@ -228,7 +216,7 @@ final class SyncCoordinatorTests: XCTestCase {
         // still finds the decision and must start a fresh post-decision watch.
         let decided = try await coordinator.refreshAssigned(
             previous: handedOff.snapshot,
-            now: now.addingTimeInterval(400),
+            now: now.addingTimeInterval(430),
             configuration: .blank
         )
 
@@ -239,10 +227,110 @@ final class SyncCoordinatorTests: XCTestCase {
 
         _ = try await coordinator.refreshAssigned(
             previous: decided.snapshot,
-            now: now.addingTimeInterval(415),
+            now: now.addingTimeInterval(490),
             configuration: .blank
         )
         XCTAssertEqual(timelineRequestCount, 3, "A decided PR should remain on the targeted watch for a prompt merge update")
+    }
+
+    func testPendingReviewsAreReadInBatchesOfTwentyOnEveryOtherPass() async throws {
+        let ids = (0..<48).map { String(format: "pr-%02d", $0) }
+        var batches: [[String]] = []
+        StubURLProtocol.handler = { request in
+            let (query, variables) = try StubURLProtocol.graphQLBody(of: request)
+            guard query.contains("PullRequestRecentTimelines") else { return Self.emptySearch(request) }
+            let requested = try XCTUnwrap(variables["ids"] as? [String])
+            batches.append(requested)
+            return Self.response(request, #"{"data":{"nodes":[\#(requested.map { Self.approvedNode($0) }.joined(separator: ","))]}}"#)
+        }
+        let coordinator = SyncCoordinator(api: GitHubAPI(token: "test", session: Self.stubSession()))
+        let previous = pendingSnapshot(ids: ids)
+
+        _ = try await coordinator.refreshAssigned(previous: previous, now: now, configuration: .blank)
+        XCTAssertTrue(batches.isEmpty)
+        let result = try await coordinator.refreshAssigned(previous: previous, now: now, configuration: .blank)
+
+        XCTAssertEqual(batches.map(\.count), [20, 20, 8])
+        XCTAssertEqual(batches.flatMap { $0 }, ids)
+        XCTAssertNil(result.snapshot.metadata.lastError)
+        XCTAssertEqual(result.snapshot.handoffs.count, 48)
+        for handoff in result.snapshot.handoffs {
+            guard case let .approved(_, reviewID) = handoff.outcome else { return XCTFail("Expected an approval") }
+            XCTAssertEqual(reviewID, "review-\(handoff.pullRequestID)", "Each result must land on its own pull request")
+        }
+    }
+
+    func testAnUnreadablePullRequestDoesNotHoldBackOtherPendingReviews() async throws {
+        let ids = (0..<25).map { String(format: "pr-%02d", $0) }
+        StubURLProtocol.handler = { request in
+            let (query, variables) = try StubURLProtocol.graphQLBody(of: request)
+            guard query.contains("PullRequestRecentTimelines") else { return Self.emptySearch(request) }
+            let requested = try XCTUnwrap(variables["ids"] as? [String])
+            let nodes = requested.map { $0 == "pr-00" ? "null" : Self.approvedNode($0) }.joined(separator: ",")
+            let errors = requested.contains("pr-00")
+                ? #","errors":[{"path":["nodes",0],"message":"Could not resolve to a node"}]"# : ""
+            return Self.response(request, #"{"data":{"nodes":[\#(nodes)]}\#(errors)}"#)
+        }
+        let coordinator = SyncCoordinator(api: GitHubAPI(token: "test", session: Self.stubSession()))
+        let previous = pendingSnapshot(ids: ids)
+
+        _ = try await coordinator.refreshAssigned(previous: previous, now: now, configuration: .blank)
+        let result = try await coordinator.refreshAssigned(previous: previous, now: now, configuration: .blank)
+
+        XCTAssertEqual(result.snapshot.handoffs.filter { $0.outcome == .pending }.map(\.pullRequestID), ["pr-00"])
+        XCTAssertEqual(result.snapshot.metadata.lastError, "Could not resolve to a node")
+    }
+
+    func testAFailedBatchStopsFurtherRequestsAndKeepsEarlierResults() async throws {
+        let ids = (0..<60).map { String(format: "pr-%02d", $0) }
+        var batches = 0
+        StubURLProtocol.handler = { request in
+            let (query, variables) = try StubURLProtocol.graphQLBody(of: request)
+            guard query.contains("PullRequestRecentTimelines") else { return Self.emptySearch(request) }
+            batches += 1
+            guard batches == 1 else { return Self.response(request, #"{"message":"timeout"}"#, status: 502) }
+            let requested = try XCTUnwrap(variables["ids"] as? [String])
+            return Self.response(request, #"{"data":{"nodes":[\#(requested.map { Self.approvedNode($0) }.joined(separator: ","))]}}"#)
+        }
+        let coordinator = SyncCoordinator(api: GitHubAPI(token: "test", session: Self.stubSession()))
+        let previous = pendingSnapshot(ids: ids)
+
+        _ = try await coordinator.refreshAssigned(previous: previous, now: now, configuration: .blank)
+        let result = try await coordinator.refreshAssigned(previous: previous, now: now, configuration: .blank)
+
+        XCTAssertEqual(batches, 2)
+        XCTAssertEqual(result.snapshot.handoffs.filter { $0.outcome != .pending }.count, 20)
+        XCTAssertNotNil(result.snapshot.metadata.lastError)
+    }
+
+    /// The reviewer can be assigned up to five minutes after the viewer steps
+    /// away, and GitHub can publish the events late. One-minute passes that each
+    /// take a few seconds must still see it.
+    func testHandoffWatchOutlastsTheMatchingWindowAtOneMinutePasses() async throws {
+        var watched: [TimeInterval] = []
+        var elapsed: TimeInterval = 0
+        StubURLProtocol.handler = { request in
+            let (query, _) = try StubURLProtocol.graphQLBody(of: request)
+            guard query.contains("PullRequestRecentTimelines") else { return Self.emptySearch(request) }
+            watched.append(elapsed)
+            return Self.response(request, #"{"data":{"nodes":[{"updatedAt":"2027-01-15T08:00:00Z","isDraft":false,"state":"OPEN","mergedAt":null,"closedAt":null,"timelineItems":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}]}}"#)
+        }
+        let coordinator = SyncCoordinator(api: GitHubAPI(token: "test", session: Self.stubSession()))
+        var snapshot = pendingSnapshot(ids: ["pr"])
+        snapshot.events = []
+        snapshot.handoffs = []
+        snapshot.assignedPullRequestIDs = ["pr"]
+
+        while elapsed < 600 {
+            snapshot = try await coordinator.refreshAssigned(
+                previous: snapshot, now: now.addingTimeInterval(elapsed), configuration: .blank
+            ).snapshot
+            elapsed += RefreshSchedule.passInterval + 5
+        }
+
+        XCTAssertEqual(watched.first, 0)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(watched.last), HandoffMatcher.matchingWindow + RefreshSchedule.passInterval)
+        XCTAssertLessThan(try XCTUnwrap(watched.last), 480, "The watch must end")
     }
 
     func testTimelineNotificationDeltaIsEmptyBeforeBaseline() {
@@ -511,6 +599,61 @@ final class SyncCoordinatorTests: XCTestCase {
             SyncCoordinator.eligibleAt(createdAt: createdAt, currentIsDraft: true, events: [tiedDraft, tiedReady]),
             ready.at
         )
+    }
+
+    private let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+    /// Each pull request was handed to a reviewer ten minutes ago and is undecided.
+    private func pendingSnapshot(ids: [String]) -> AppSnapshot {
+        let viewer = GitHubUser(id: "viewer", login: "me", kind: .user)
+        let reviewer = GitHubUser(id: "reviewer", login: "alice", kind: .user)
+        let events = SyncCoordinator.sortedTimelineEvents(ids.flatMap { id in
+            [TimelineEventKind.unassigned(viewer), .assigned(reviewer), .reviewRequested(reviewer)].enumerated().map {
+                TimelineEvent(
+                    id: "\(id)-\($0.offset)", pullRequestID: id, kind: $0.element,
+                    at: now.addingTimeInterval(-600), sourceOrder: $0.offset
+                )
+            }
+        })
+        var metadata = SyncMetadata.empty
+        metadata.baselineEstablished = true
+        metadata.lastSuccessfulSync = now.addingTimeInterval(-60)
+        return AppSnapshot(
+            viewer: viewer,
+            pullRequests: ids.enumerated().map { index, id in
+                PullRequestSnapshot(
+                    id: id, repository: "o/r", number: index + 1, title: id,
+                    url: URL(string: "https://github.com/o/r/pull/\(index + 1)")!, authorID: viewer.id,
+                    eligibleAt: now.addingTimeInterval(-3_600), updatedAt: now.addingTimeInterval(-600),
+                    isDraft: false, state: .open
+                )
+            },
+            events: events,
+            handoffs: HandoffResolver.resolve(
+                handoffs: HandoffMatcher.match(events: events, viewerID: viewer.id), events: events
+            ),
+            assignedPullRequestIDs: [], attentionItems: [], metadata: metadata
+        )
+    }
+
+    private static func approvedNode(_ id: String) -> String {
+        #"{"updatedAt":"2027-01-15T07:59:00Z","isDraft":false,"state":"OPEN","mergedAt":null,"closedAt":null,"timelineItems":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"__typename":"PullRequestReview","id":"review-\#(id)","submittedAt":"2027-01-15T07:59:00Z","state":"APPROVED","author":{"__typename":"User","id":"reviewer","login":"alice"}}]}}"#
+    }
+
+    private static func stubSession() -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StubURLProtocol.self]
+        return URLSession(configuration: configuration)
+    }
+
+    private static func emptySearch(_ request: URLRequest) -> (HTTPURLResponse, Data) {
+        response(request, #"{"data":{"search":{"issueCount":0,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}"#)
+    }
+
+    private static func response(
+        _ request: URLRequest, _ payload: String, status: Int = 200
+    ) -> (HTTPURLResponse, Data) {
+        (HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
     }
 
     private static func readBodyStream(_ stream: InputStream?) -> Data? {
