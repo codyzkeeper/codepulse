@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   test:
-    name: Unit tests
+    name: Unit tests and release build
     runs-on: macos-26
     timeout-minutes: 30
     steps:
@@ -27,15 +27,9 @@ jobs:
           -scheme PRThroughput
           -destination 'platform=macOS,arch=arm64'
           CODE_SIGNING_ALLOWED=NO
-
-  release:
-    name: Universal release build
-    runs-on: macos-26
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
       - run: command -v xcodegen || brew install xcodegen
-      - run: Scripts/build_release.sh
+      - name: Build the universal release
+        run: Scripts/build_release.sh
       - name: Archive the app with its signature intact
         run: ditto -c -k --keepParent outputs/Codepulse.app Codepulse.zip
       - uses: actions/upload-artifact@v7
